@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from datetime import datetime, timezone
 
@@ -17,9 +18,24 @@ app = FastAPI(
     description="Vendor onboarding and verification workflow",
 )
 
+# Keep local development origins and add the deployed frontend origin(s)
+# through the comma-separated CORS_ORIGINS environment variable on Render.
+allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+extra_origins = os.getenv("CORS_ORIGINS", "")
+if extra_origins:
+    allowed_origins.extend(
+        origin.strip()
+        for origin in extra_origins.split(",")
+        if origin.strip()
+    )
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
