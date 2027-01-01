@@ -579,7 +579,7 @@ export default function App() {
                   <div className="check" key={i}>
                     <span>{c.check}</span>
                     <b className={'check-' + c.status}>
-                      {c.status.replaceAll('_',' ').toUpperCase()}
+                      {c.status.replace(/_/g, ' ').toUpperCase()}
                     </b>
                     <small>{c.detail}</small>
                   </div>
@@ -831,7 +831,7 @@ function DetailPanel({detail}: {detail:Detail}) {
       {detail.result.checks.map((c,i)=>(
         <div className="check" key={i}>
           <span>{c.check}</span>
-          <b className={'check-'+c.status}>{c.status.replaceAll('_',' ')}</b>
+          <b className={'check-'+c.status}>{c.status.replace(/_/g, ' ')}</b>
           <small>{c.detail}</small>
         </div>
       ))}
