@@ -80,6 +80,16 @@ type Detail = {
   };
 };
 
+type OnboardResponse = {
+  id: number;
+  submission?: Record<string, string>;
+  extracted: Record<string, string>;
+  documents: string[];
+  document_extractions?: DocumentExtraction[];
+  stages: { name: string; status: string; detail: string }[];
+  result: Detail['result'];
+};
+
 type ReviewHistory = {
   reviewer: string;
   decision: string;
@@ -121,6 +131,7 @@ export default function App() {
   const [reviewer, setReviewer] = useState('Demo Analyst');
   const [comments, setComments] = useState('');
   const [error, setError] = useState('');
+  const [uploadError, setUploadError] = useState('');
   const [files, setFiles] = useState<FileList | null>(null);
 
   const [form, setForm] = useState({
@@ -157,6 +168,7 @@ export default function App() {
     e.preventDefault();
     setBusy(true);
     setError('');
+    setUploadError('');
     setDetail(null);
 
     try {
@@ -173,11 +185,37 @@ export default function App() {
         body
       });
 
-      const data = await r.json();
+      const responseText = await r.text();
+      let responseBody: unknown = {};
+      try {
+        responseBody = responseText ? JSON.parse(responseText) : {};
+      } catch {
+        responseBody = {};
+      }
 
       if (!r.ok) {
-        throw new Error(data.detail || 'Submission failed');
+        const errorBody = responseBody && typeof responseBody === 'object'
+          ? responseBody as { detail?: unknown }
+          : {};
+        const errorDetail = errorBody.detail;
+        const detail = typeof errorDetail === 'string'
+          ? errorDetail
+          : Array.isArray(errorDetail)
+          ? errorDetail.map(item => {
+            if (typeof item === 'string') return item;
+            if (item && typeof item === 'object' && 'msg' in item) return String(item.msg);
+            return 'Invalid upload';
+          }).join(' ')
+          : '';
+        const selectedNames = files ? Array.from(files).map(file => file.name) : [];
+        const message = detail || responseText.trim() || `Upload failed (HTTP ${r.status}).`;
+        const namedMessage = selectedNames.length === 1 && !message.includes(selectedNames[0])
+          ? `${selectedNames[0]}: ${message}`
+          : message;
+        throw new Error(namedMessage);
       }
+
+      const data = responseBody as OnboardResponse;
 
       setDetail({
         id: data.id,
@@ -195,7 +233,7 @@ export default function App() {
       await refresh();
 
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Submission failed');
+      setUploadError(e instanceof Error ? e.message : 'Submission failed. Please check the uploaded PDF and try again.');
     } finally {
       setBusy(false);
     }
@@ -395,7 +433,16 @@ export default function App() {
                   <span className="step">01 / INTAKE</span>
                 </div>
 
-                <form onSubmit={submit}>
+                <form onSubmit={submit} aria-busy={busy}>
+                  {uploadError && (
+                    <div className="upload-error" role="alert" aria-live="assertive">
+                      <AlertTriangle size={17}/>
+                      <div>
+                        <b>Upload could not be processed</b>
+                        <p>{uploadError}</p>
+                      </div>
+                    </div>
+                  )}
                   <div className="fields">
                     <Field label="Legal company name"
                       value={form.vendor_name}
@@ -438,7 +485,10 @@ export default function App() {
                     <b>Upload supporting documents</b>
                     <span>PAN, GST certificate, cancelled cheque / bank proof · PDF · max 8 MB each</span>
                     <input type="file" accept="application/pdf,.pdf"
-                      multiple onChange={e => setFiles(e.target.files)}/>
+                      multiple disabled={busy} onChange={e => {
+                        setFiles(e.target.files);
+                        setUploadError('');
+                      }}/>
                     <em>
                       {files
                         ? Array.from(files).map(f => f.name).join(' · ')
