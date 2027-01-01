@@ -4,12 +4,13 @@ import re
 from datetime import datetime, timezone
 
 import fitz
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app.db import connect, init_db
 from app.services.extractor import extract_documents, combine_document_fields
+from app.services.report import build_investigation_report
 from app.services.verification import verify
 
 app = FastAPI(
@@ -51,8 +52,50 @@ class ReviewRequest(BaseModel):
     reviewer: str = Field(min_length=1, max_length=100)
     comments: str = Field(min_length=5, max_length=1000)
 
+class SimulationRequest(BaseModel):
+    resolved_check_indices: list[int] = Field(default_factory=list, max_length=100)
+
 def normalize_identifier(value: str | None) -> str:
     return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
+
+def stored_payload(row) -> dict:
+    try:
+        return json.loads(row["payload"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return {}
+
+def stored_result(row) -> dict:
+    try:
+        return json.loads(row["result"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return {}
+
+def flagged_checks(result: dict) -> list[dict]:
+    return [check for check in result.get("checks", [])
+            if int(check.get("risk_points", 0) or 0) > 0 or check.get("status") in ("review", "fail", "incomplete")]
+
+def recommended_actions(checks: list[dict]) -> list[str]:
+    actions = []
+    for check in checks:
+        if check.get("status") in ("pass", "not_verified") or not int(check.get("risk_points", 0) or 0):
+            continue
+        name = check.get("check", "This check")
+        detail = check.get("detail", "")
+        if "duplicate" in name.lower():
+            action = f"Review the linked applications for {name.removeprefix('Duplicate ').removesuffix(' detection').lower()} reuse and confirm the relationship with the vendor."
+        elif "format" in name.lower():
+            action = f"Request and verify corrected source documentation for {name}."
+        elif "document" in name.lower() or "pdf" in name.lower():
+            action = f"Review the supporting documents and resolve: {detail}"
+        elif "account name" in name.lower():
+            action = "Confirm the bank account holder relationship against supporting bank proof."
+        elif "required" in name.lower() or "missing" in name.lower():
+            action = f"Request the missing information identified by this check: {detail}"
+        else:
+            action = f"Investigate and document the outcome for {name}: {detail}"
+        if action not in actions:
+            actions.append(action)
+    return actions
 
 def apply_duplicate_checks(submission: dict, result: dict) -> None:
     """Flag identifiers already used by another vendor record for analyst review."""
@@ -324,6 +367,92 @@ def review_vendor(vendor_id: int, request: ReviewRequest):
         "reviewer": reviewer, "comments": comments, "reviewed_at": now,
         "message": f"Vendor application manually {decision}.",
     }
+
+@app.get("/api/vendors/{vendor_id}/intelligence")
+def vendor_intelligence(vendor_id: int):
+    with connect() as con:
+        row = con.execute("SELECT * FROM vendors WHERE id = ?", (vendor_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Vendor not found.")
+        all_rows = con.execute("SELECT * FROM vendors WHERE id != ? ORDER BY id DESC", (vendor_id,)).fetchall()
+
+    payload = stored_payload(row)
+    result = stored_result(row)
+    submission = payload.get("submission", {})
+    keys = (("PAN", "pan"), ("GSTIN", "gstin"), ("Bank account number", "bank_account_number"), ("Email", "email"))
+    current = {field: normalize_identifier(submission.get(field) or (row["email"] if field == "email" else "")) for _, field in keys}
+    connections = []
+    for other in all_rows:
+        other_payload = stored_payload(other)
+        other_submission = other_payload.get("submission", {})
+        matched = [label for label, field in keys
+                   if current[field] and current[field] == normalize_identifier(
+                       other_submission.get(field) or (other["email"] if field == "email" else ""))]
+        if not matched:
+            continue
+        other_result = stored_result(other)
+        history = other_payload.get("review_history", [])
+        connections.append({
+            "vendor_id": other["id"],
+            "vendor_name": other["vendor_name"] or other_submission.get("vendor_name") or "Unknown vendor",
+            "decision": other["decision"],
+            "risk_score": other["risk_score"],
+            "matching_identifiers": matched,
+            "flagged_checks": flagged_checks(other_result),
+            "review_history": history,
+            "previously_rejected": other["decision"] == "rejected",
+            "previously_flagged": bool(flagged_checks(other_result)),
+        })
+
+    checks = result.get("checks", [])
+    return {
+        "vendor_id": vendor_id,
+        "decision": row["decision"],
+        "risk_score": int(row["risk_score"]),
+        "checks": checks,
+        "recommended_actions": recommended_actions(checks),
+        "connections": connections,
+        "connection_notice": "A shared identifier is a match for analyst review; it does not establish fraud or wrongdoing.",
+    }
+
+@app.post("/api/vendors/{vendor_id}/simulate")
+def simulate_vendor_risk(vendor_id: int, request: SimulationRequest):
+    with connect() as con:
+        row = con.execute("SELECT risk_score, result FROM vendors WHERE id = ?", (vendor_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Vendor not found.")
+    result = stored_result(row)
+    checks = result.get("checks", [])
+    requested = sorted(set(request.resolved_check_indices))
+    if any(index < 0 or index >= len(checks) for index in requested):
+        raise HTTPException(status_code=400, detail="One or more check indices are invalid.")
+    selected = []
+    for index in requested:
+        check = checks[index]
+        if check.get("status") in ("pass", "not_verified") or int(check.get("risk_points", 0) or 0) <= 0:
+            raise HTTPException(status_code=400, detail=f"Check {index} is not an unresolved risk check.")
+        selected.append({"index": index, "check": check.get("check", "Unknown check"),
+                         "risk_points_removed": int(check.get("risk_points", 0) or 0)})
+
+    # Existing checks are the deterministic score contributions. This mirrors verify()'s
+    # sum and 0–100 cap, including duplicate-check contributions appended at onboarding.
+    raw_score = sum(int(check.get("risk_points", 0) or 0) for check in checks)
+    original_score = min(100, raw_score)
+    simulated_score = min(100, max(0, raw_score - sum(item["risk_points_removed"] for item in selected)))
+    return {"simulated": True, "original_score": original_score,
+            "simulated_score": simulated_score, "resolved_checks": selected,
+            "notice": "Simulation only. No vendor record, score, or decision was changed."}
+
+@app.get("/api/vendors/{vendor_id}/report")
+def download_investigation_report(vendor_id: int):
+    vendor = get_vendor(vendor_id)
+    intelligence = vendor_intelligence(vendor_id)
+    pdf_bytes = build_investigation_report(vendor, intelligence)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="vendor-investigation-{vendor_id}.pdf"'},
+    )
 
 @app.get("/api/vendors/{vendor_id}")
 def get_vendor(vendor_id: int):

@@ -3,7 +3,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import {
   ShieldCheck, LayoutDashboard, Building2, FileCheck2,
   UploadCloud, CheckCircle2, Clock3, XCircle, AlertTriangle,
-  ArrowRight, Activity, RefreshCw, ClipboardCheck, Eye
+  ArrowRight, Activity, RefreshCw, ClipboardCheck, Eye, Download
 } from 'lucide-react';
 
 const API = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '');
@@ -21,6 +21,35 @@ type Check = {
   check: string;
   status: string;
   detail: string;
+  risk_points?: number;
+  matched_vendor_ids?: number[];
+};
+
+type Intelligence = {
+  vendor_id: number;
+  risk_score: number;
+  checks: Check[];
+  recommended_actions: string[];
+  connection_notice: string;
+  connections: {
+    vendor_id: number;
+    vendor_name: string;
+    decision: string;
+    risk_score: number;
+    matching_identifiers: string[];
+    flagged_checks: Check[];
+    review_history: ReviewHistory[];
+    previously_rejected: boolean;
+    previously_flagged: boolean;
+  }[];
+};
+
+type Simulation = {
+  simulated: boolean;
+  original_score: number;
+  simulated_score: number;
+  resolved_checks: { index: number; check: string; risk_points_removed: number }[];
+  notice: string;
 };
 
 type DocumentExtraction = {
@@ -575,6 +604,8 @@ export default function App() {
 
                 <h3>Verification checks</h3>
 
+                <IntelligencePanel vendorId={selectedReview.id}/>
+
                 {selectedReview.checks.map((c,i) => (
                   <div className="check" key={i}>
                     <span>{c.check}</span>
@@ -793,9 +824,126 @@ function DocumentAnalysis({
   );
 }
 
+function IntelligencePanel({vendorId}: {vendorId:number}) {
+  const [data, setData] = useState<Intelligence | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState<number[]>([]);
+  const [simulation, setSimulation] = useState<Simulation | null>(null);
+  const [simulating, setSimulating] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError('');
+    setData(null);
+    setSelected([]);
+    setSimulation(null);
+    fetch(API + `/api/vendors/${vendorId}/intelligence`)
+      .then(async r => {
+        const body = await r.json();
+        if (!r.ok) throw new Error(body.detail || 'Unable to load risk intelligence.');
+        return body as Intelligence;
+      })
+      .then(body => { if (active) setData(body); })
+      .catch(e => { if (active) setError(e instanceof Error ? e.message : 'Unable to load risk intelligence.'); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [vendorId]);
+
+  function toggle(index: number) {
+    setSelected(current => current.includes(index) ? current.filter(i => i !== index) : [...current, index]);
+    setSimulation(null);
+  }
+
+  async function runSimulation() {
+    setSimulating(true);
+    setError('');
+    try {
+      const r = await fetch(API + `/api/vendors/${vendorId}/simulate`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({resolved_check_indices: selected})
+      });
+      const body = await r.json();
+      if (!r.ok) throw new Error(body.detail || 'Simulation failed.');
+      setSimulation(body as Simulation);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Simulation failed.');
+    } finally {
+      setSimulating(false);
+    }
+  }
+
+  async function downloadReport() {
+    setDownloading(true);
+    setError('');
+    try {
+      const response = await fetch(API + `/api/vendors/${vendorId}/report`);
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.detail || 'Could not generate the investigation report.');
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `vendor-investigation-${vendorId}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Could not generate the investigation report.');
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  if (loading) return <section className="intel-panel"><b>Risk intelligence</b><p>Loading stored checks and vendor history…</p></section>;
+  if (error && !data) return <section className="intel-panel"><b>Risk intelligence unavailable</b><p className="intel-error">{error}</p></section>;
+  if (!data) return null;
+
+  const unresolved = data.checks.map((check,index)=>({check,index})).filter(({check}) =>
+    (check.risk_points || 0) > 0 && !['pass','not_verified'].includes(check.status));
+
+  return <section className="intel-panel">
+    <div className="intel-heading"><div><h3>Risk intelligence</h3><p>Deterministic breakdown from the stored verification checks.</p></div><div className="intel-heading-actions"><span className="intel-score">Actual score: {data.risk_score} / 100</span><button className="secondary report-btn" onClick={downloadReport} disabled={downloading}><Download size={14}/>{downloading ? 'Generating PDF…' : 'Generate Investigation Report'}</button></div></div>
+    {error && <p className="intel-error">{error}</p>}
+
+    <h4>Risk indicators and supporting evidence</h4>
+    {data.checks.map((check,index)=><div className="intel-check" key={`${check.check}-${index}`}>
+      <div><b>{check.check}</b><span className={'check-'+check.status}>{check.status.replace(/_/g,' ')}</span></div>
+      <small>{check.detail}</small>
+      <em>{check.risk_points || 0} risk points</em>
+    </div>)}
+
+    <h4>Recommended next actions</h4>
+    {data.recommended_actions.length ? <ul className="intel-actions">{data.recommended_actions.map((action,i)=><li key={i}>{action}</li>)}</ul> : <p className="intel-muted">No action is recommended by the current risk checks.</p>}
+
+    <h4>Connected vendor records ({data.connections.length})</h4>
+    <p className="intel-muted">{data.connection_notice}</p>
+    {data.connections.length ? data.connections.map(v=><article className="connection-card" key={v.vendor_id}>
+      <div className="connection-head"><b>#{v.vendor_id} · {v.vendor_name}</b><span className={'badge '+v.decision}>{v.decision}</span></div>
+      <small>Shared identifiers: {v.matching_identifiers.join(', ')} · Prior score: {v.risk_score}/100</small>
+      {(v.previously_rejected || v.previously_flagged) && <div className="connection-alert">{v.previously_rejected ? 'Previously rejected application' : 'Previously had risk checks flagged'} — review the stored history below.</div>}
+      {v.flagged_checks.length > 0 && <details><summary>{v.flagged_checks.length} prior flagged checks</summary>{v.flagged_checks.map((c,i)=><p key={i}><b>{c.check}</b> ({c.status}, {c.risk_points || 0} points): {c.detail}</p>)}</details>}
+      {v.review_history.length > 0 && <details><summary>{v.review_history.length} review history entries</summary>{v.review_history.map((h,i)=><p key={i}>{h.reviewed_at ? new Date(h.reviewed_at).toLocaleString() : 'Date unavailable'} · {h.reviewer || 'Reviewer unavailable'} · {h.decision}: {h.comments}</p>)}</details>}
+      {v.flagged_checks.length === 0 && v.review_history.length === 0 && <p className="intel-muted">No stored flagged checks or review history for this record.</p>}
+    </article>) : <p className="intel-muted">No matching identifiers were found in other stored vendor submissions.</p>}
+
+    <h4>What-if risk simulator</h4>
+    <p className="intel-muted">Select unresolved, positive-point checks to simulate as resolved. This does not change the actual score or decision.</p>
+    {unresolved.length ? <div className="sim-checks">{unresolved.map(({check,index})=><label key={index}><input type="checkbox" checked={selected.includes(index)} onChange={()=>toggle(index)}/><span>{check.check} · {check.risk_points} points</span></label>)}</div> : <p className="intel-muted">There are no unresolved checks with risk points to simulate.</p>}
+    <button className="secondary simulate-btn" disabled={simulating || unresolved.length === 0} onClick={runSimulation}>{simulating ? 'Calculating…' : 'Run simulation'}</button>
+    {simulation && <div className="simulation-result"><b>SIMULATED ONLY</b><div><span>Original score<strong>{simulation.original_score}</strong></span><span>Simulated score<strong>{simulation.simulated_score}</strong></span></div><small>{simulation.resolved_checks.length ? `Simulated resolved: ${simulation.resolved_checks.map(x=>x.check).join(', ')}. ` : 'No checks selected. '}{simulation.notice}</small></div>}
+  </section>;
+}
+
 function DetailPanel({detail}: {detail:Detail}) {
   return (
     <>
+      <IntelligencePanel vendorId={detail.id}/>
       <div className="decision">
         <div>
           <small>APPLICATION #{detail.id}</small>
